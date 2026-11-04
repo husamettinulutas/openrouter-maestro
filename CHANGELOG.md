@@ -3,7 +3,7 @@
 All notable changes to **OpenRouter Maestro** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [1.3.0]
+## [1.3.3]
 
 **Copilot Chat now shows how much context you have used** ([#2](https://github.com/husamettinulutas/openrouter-maestro/issues/2)).
 
@@ -13,6 +13,30 @@ This project follows [Semantic Versioning](https://semver.org/).
 - Claude Code needed no change. It reads usage from OpenRouter's Anthropic-format responses on its own, and Maestro already sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
 
 > Re-activate your Codex model once (or switch to another one) to write the new keys, then reload the window.
+
+## [1.3.2]
+
+- **DeepSeek tool calls run instead of showing up as markup.** DeepSeek models such as `deepseek/deepseek-v4.1-flash` sometimes write a tool call into the reply as DSML text (`<｜DSML｜invoke name="…">`, `｜calls｜ … ｜/calls｜`) instead of a structured tool call, so the chat showed raw markup and the tool never ran. Maestro now takes that markup out of the reply and runs the call. The older `<｜tool▁calls▁begin｜>` form is handled the same way. Markup that holds no usable call is still shown as is. ([#1](https://github.com/husamettinulutas/openrouter-maestro/issues/1))
+
+## [1.3.1]
+
+- **Web fetch works while you are signed in without a Copilot plan.** Models often picked Copilot's own `fetch_webpage` tool, which fails with *"Your subscription has ended"* for a signed-in account whose plan has lapsed, so signing out of GitHub was the only fix. When **Fetch Web Page (Maestro)** is available, Copilot's fetch tool is now left out of requests to Maestro's models. Turn this off with `openrouterMaestro.replaceCopilotFetch`.
+- **The utility model offer appears once.** It used to come back in every window and every new project until you clicked **Don't ask again**, because a notification closed or left unanswered did not count. It is now shown once per install, and only once you use Maestro's models in Copilot. **OpenRouter Maestro: Choose Utility Model for Copilot** sets it any time.
+
+## [1.3.0]
+
+**Copilot without a Copilot subscription.** Several Copilot features call GitHub's own services and fail, or are missing, without a paid plan. Maestro now provides each of them through OpenRouter. These changes come from OpenRouter Copilot Model Manager 1.2.1–1.3.0; the README has a table of what is covered.
+
+- **Web fetch.** A **Fetch Web Page (Maestro)** tool (`#maestroFetch`) reads pages itself. Copilot's own fetch fails with *"Your subscription has ended"* once a plan has lapsed.
+- **Web search.** **OpenRouter Maestro: Toggle Web Search** lets Copilot models that call tools search the web through OpenRouter, with the sources listed under the answer. Exa by default (about $0.007 per search); Parallel is cheaper but returned results months old in tests. If a provider refuses web search, the request goes through without it.
+- **Semantic code search.** A **Codebase Search (Maestro)** tool (`#maestroCodebase`) finds code by meaning, which Copilot's `#codebase` no longer offers to OpenRouter models. It asks before the first index, keeps the index on your machine and never sends `.env` or key files.
+- **Chat titles, commit messages and edit repair.** **OpenRouter Maestro: Choose Utility Model for Copilot** points Copilot's utility models at a small OpenRouter model. Maestro offers this once and never replaces a utility model you chose yourself without asking.
+- **Inline suggestions.** **OpenRouter Maestro: Toggle Inline Completions** turns on ghost-text suggestions from an OpenRouter model (Codestral by default). Off by default: every suggestion is a paid request.
+- **See which model answered.** With a router such as `openrouter/auto`, the status bar names the model that answered and its provider, and the cost shown is the one OpenRouter billed.
+- **Routers show "Varies"** instead of a broken negative price, and sort last by price.
+- **Tool results reach the model intact.** Structured (prompt-tsx) tool output no longer arrives as `[object Object]`, and images returned by tools go to vision models.
+- **API key from the environment.** When no key is stored, Maestro uses `OPENROUTER_API_KEY`.
+- Claude Code and Codex are unchanged: their own web search and fetch already work through OpenRouter as Maestro configures them.
 
 ## [1.2.1]
 

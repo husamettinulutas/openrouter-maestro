@@ -1,11 +1,18 @@
 import * as vscode from 'vscode';
 import * as https from 'https';
+import { randomUUID } from 'crypto';
 import { ModelCache } from '../cache/modelCache';
 import { SecretsManager } from '../utils/secrets';
 import { Logger } from '../utils/logger';
 import { ProcessedModel, SelectedModel } from '../types/models';
 import { normalizeApiKey } from '../utils/apiKeyUtils';
 import { getAttributionHeaders } from '../utils/branding';
+import { flattenToolResultContent } from '../utils/toolResultContent';
+import { describeServedModel, shortModelName } from '../utils/servedModel';
+import { buildWebSearchTool, collectCitations, formatSources, normalizeEngine, UrlCitation } from '../utils/webSearch';
+import { withoutCopilotFetch } from '../utils/toolReplacement';
+import { DsmlStreamFilter, paramTypesFromTools } from '../utils/dsml';
+import { FETCH_TOOL_NAME } from '../tools/fetchWebPageTool';
 import {
   buildThinkingEffortSchema,
   resolveReasoningEffort,
@@ -137,8 +144,15 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
       selected.some((s) => s.id === m.id && s.enabled),
     );
 
+    // The utility model (titles, commit messages) is offered to Copilot even
+    // when it is not in the picker, so chat.utilityModel can resolve it.
+    const utilityId = getConfig<string | null>('utilityModel', null);
+    const utilityModel = utilityId && !activeModels.some((m) => m.id === utilityId)
+      ? this.cache.getModel(utilityId)
+      : undefined;
+
     const globalDefault = getConfig<string | null>('defaultReasoningEffort', null);
-    return activeModels.map((m) => {
+    const infos: vscode.LanguageModelChatInformation[] = activeModels.map((m) => {
       const selectedEntry = selected.find((s) => s.id === m.id);
       const effortDefault = selectedEntry?.reasoningEffort || globalDefault || undefined;
       return {
@@ -167,6 +181,25 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
           : {}),
       };
     });
+    if (utilityModel) {
+      const maxOutput = utilityModel.maxOutputTokens || 4096;
+      infos.push({
+        id: utilityModel.id,
+        name: `${utilityModel.name} (utility)`,
+        family: 'OpenRouter',
+        version: '1.0.0',
+        maxInputTokens: this.calculateMaxInputTokens(utilityModel.contextLength, maxOutput),
+        maxOutputTokens: maxOutput,
+        tooltip: `${utilityModel.id}\nCopilot uses it for chat titles, commit messages and other small tasks.`,
+        capabilities: {
+          imageInput: utilityModel.capabilities.vision,
+          toolCalling: utilityModel.capabilities.toolCalling,
+        },
+        isUserSelectable: false,
+        isBYOK: true,
+      } as vscode.LanguageModelChatInformation);
+    }
+    return infos;
   }
 
   // ────────────────────────────────────────────────────────────────────────────
@@ -198,7 +231,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     }
 
     // Format messages (with system role support)
-    let formattedMessages = this.formatMessages(messages);
+    let formattedMessages = this.formatMessages(messages, model.capabilities?.imageInput === true);
 
     // Proactively strip long base64 blobs so organization guardrails don't
     // block the request as base64_encoded_injection (and to save tokens).
@@ -211,7 +244,8 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     }
 
     // Build tool definitions
-    const { tools, toolChoice } = this.buildToolDefinitions(_options);
+    const { tools, toolChoice } = this.buildToolDefinitions(this.preferOwnFetchTool(_options, messages));
+    const serverTools = this.buildServerTools(model, tools);
 
     // Resolve thinking effort: Copilot picker → per-model override → global setting → catalog default
     const selectedModels = this.globalState.get<SelectedModel[]>('openrouter-selected-models') || [];
@@ -227,7 +261,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     );
 
     // Build request body (with model parameters from settings)
-    const requestBody = this.buildRequestBody(model.id, formattedMessages, tools, toolChoice, reasoningEffort);
+    const requestBody = this.buildRequestBody(model.id, formattedMessages, tools, toolChoice, reasoningEffort, serverTools);
 
     // Warn about very large request bodies that may cause invalid_json errors
     const bodySize = JSON.stringify(requestBody).length;
@@ -240,11 +274,25 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     const timeoutSeconds = getConfig<number>('requestTimeoutSeconds', 60);
 
     Logger.info(
-      `Sending request to OpenRouter: model=${model.id}, messages=${formattedMessages.length}, tools=${tools?.length || 0}, bodySize=${(bodySize / 1024).toFixed(0)}KB, effort=${reasoningEffort ?? 'default'}`,
+      `Sending request to OpenRouter: model=${model.id}, messages=${formattedMessages.length}, tools=${tools?.length || 0}` +
+      `${serverTools.length ? ' + web search' : ''}, bodySize=${(bodySize / 1024).toFixed(0)}KB, effort=${reasoningEffort ?? 'default'}`,
     );
 
     try {
-      await this.makeRequestWithRetry(requestBody, apiKey, progress, token, maxRetries, timeoutSeconds);
+      try {
+        // With web search on, a rejection is not shown yet: some endpoints refuse
+        // server tools, and the same request without them should still work.
+        await this.makeRequestWithRetry(requestBody, apiKey, progress, token, maxRetries, timeoutSeconds, serverTools.length > 0);
+      } catch (err: any) {
+        if (!serverTools.length || token.isCancellationRequested || !(err instanceof OpenRouterRequestError)) { throw err; }
+        if (err.statusCode !== undefined && [400, 404, 422].includes(err.statusCode)) {
+          Logger.warn(`Request with web search was rejected (HTTP ${err.statusCode}); retrying without web search. ${err.details ?? ''}`);
+          const plainBody = this.buildRequestBody(model.id, formattedMessages, tools, toolChoice, reasoningEffort, []);
+          await this.makeRequestWithRetry(plainBody, apiKey, progress, token, maxRetries, timeoutSeconds);
+        } else {
+          throw err;
+        }
+      }
     } catch (err: any) {
       // Cancellation is not an error
       if (token.isCancellationRequested) { return; }
@@ -291,7 +339,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
               '\n🛡️ Request blocked by OpenRouter guardrails — retrying once with base64 content removed...\n',
             ),
           );
-          const retryBody = this.buildRequestBody(model.id, cleaned, tools, toolChoice, reasoningEffort);
+          const retryBody = this.buildRequestBody(model.id, cleaned, tools, toolChoice, reasoningEffort, serverTools);
           try {
             await this.makeRequestWithRetry(retryBody, apiKey, progress, token, 0, timeoutSeconds);
             return;
@@ -435,8 +483,13 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
   /**
    * Format VS Code messages for OpenRouter API.
    * Supports: system role, multimodal/vision, tool calls, tool results.
+   * `allowImages` is the model's image-input capability; images returned by tools
+   * are forwarded only when the model can read them.
    */
-  private formatMessages(messages: readonly vscode.LanguageModelChatRequestMessage[]): any[] {
+  private formatMessages(
+    messages: readonly vscode.LanguageModelChatRequestMessage[],
+    allowImages: boolean,
+  ): any[] {
     const formattedMessages: any[] = [];
 
     for (const msg of messages) {
@@ -479,16 +532,39 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
       // ── Handle tool result messages ──
       // VS Code sends tool results as User messages with LanguageModelToolResultPart.
       // OpenRouter/OpenAI API expects these as separate { role: 'tool', ... } messages.
+      // A tool message carries text only, so images a tool returned (screenshots,
+      // fetched pages) follow the tool messages as one user message.
       if (hasToolResultParts && Array.isArray(msg.content)) {
+        const toolImages: Array<{ type: 'image_url'; image_url: { url: string } }> = [];
         for (const part of msg.content) {
           if (this.isToolResultPart(part)) {
-            const resultContent = this.extractTextFromParts(part.content);
+            const { text, images } = flattenToolResultContent(part.content);
+            let content = text;
+            if (images.length > 0) {
+              if (allowImages) {
+                for (const img of images) {
+                  toolImages.push({
+                    type: 'image_url',
+                    image_url: { url: `data:${img.mimeType};base64,${Buffer.from(img.data).toString('base64')}` },
+                  });
+                }
+                content += `${content ? '\n' : ''}[${images.length} image(s) attached in the next message]`;
+              } else {
+                content += `${content ? '\n' : ''}[${images.length} image(s) omitted: this model does not accept images]`;
+              }
+            }
             formattedMessages.push({
               role: 'tool',
               tool_call_id: part.callId,
-              content: resultContent || '(no output)',
+              content: content || '(no output)',
             });
           }
+        }
+        if (toolImages.length > 0) {
+          formattedMessages.push({
+            role: 'user',
+            content: [{ type: 'text', text: 'Images returned by the tool call(s) above:' }, ...toolImages],
+          });
         }
         continue;
       }
@@ -573,18 +649,34 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     return '';
   }
 
-  /** Extract text from an array of content parts or a plain string. */
-  private extractTextFromParts(content: any): string {
-    if (typeof content === 'string') { return content; }
-    if (Array.isArray(content)) {
-      return content.map((p) => this.extractTextFromPart(p)).join('');
-    }
-    return '';
-  }
-
   // ────────────────────────────────────────────────────────────────────────────
   // Tool definitions
   // ────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Leave Copilot's fetch_webpage out when this extension's fetch tool is
+   * offered too: Copilot's fails for users signed in without a Copilot plan.
+   */
+  private preferOwnFetchTool(
+    options: vscode.ProvideLanguageModelChatResponseOptions,
+    messages: readonly vscode.LanguageModelChatRequestMessage[],
+  ): vscode.ProvideLanguageModelChatResponseOptions {
+    if (!options.tools?.length || !getConfig<boolean>('replaceCopilotFetch', true)) {
+      return options;
+    }
+    const called = new Set<string>();
+    for (const message of messages) {
+      for (const part of message.content) {
+        if (this.isToolCallPart(part)) { called.add(part.name); }
+      }
+    }
+    const tools = withoutCopilotFetch(options.tools, FETCH_TOOL_NAME, called);
+    if (tools.length === options.tools.length) {
+      return options;
+    }
+    Logger.debug(`Left out Copilot's fetch_webpage in favour of ${FETCH_TOOL_NAME}`);
+    return { ...options, tools };
+  }
 
   /** Convert VS Code tool definitions to OpenRouter/OpenAI format. */
   private buildToolDefinitions(options: vscode.ProvideLanguageModelChatResponseOptions): {
@@ -612,6 +704,24 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     return { tools, toolChoice };
   }
 
+  /**
+   * OpenRouter server tools to add to the request. Web search goes only to
+   * models that call tools, and only in requests that already carry tools:
+   * chat turns, not Copilot's tool-less utility calls such as titles.
+   */
+  private buildServerTools(
+    model: vscode.LanguageModelChatInformation,
+    tools: any[] | undefined,
+  ): Record<string, unknown>[] {
+    if (!getConfig<boolean>('webSearch.enabled', false) || !model.capabilities?.toolCalling || !tools?.length) {
+      return [];
+    }
+    return [buildWebSearchTool({
+      engine: normalizeEngine(getConfig<string>('webSearch.engine', 'exa')),
+      maxResults: getConfig<number>('webSearch.maxResults', 3),
+    })];
+  }
+
   // ────────────────────────────────────────────────────────────────────────────
   // Request body
   // ────────────────────────────────────────────────────────────────────────────
@@ -623,6 +733,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     tools: any[] | undefined,
     toolChoice: string | undefined,
     reasoningEffort?: string,
+    serverTools: Record<string, unknown>[] = [],
   ): any {
     const body: any = {
       model: modelId,
@@ -652,7 +763,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     }
 
     if (tools && tools.length > 0) {
-      body.tools = tools;
+      body.tools = [...tools, ...serverTools];
       body.tool_choice = toolChoice;
     }
 
@@ -686,6 +797,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     token: vscode.CancellationToken,
     maxRetries: number,
     timeoutSeconds: number,
+    quietHttpErrors = false,
   ): Promise<void> {
     let lastError: Error | undefined;
 
@@ -693,7 +805,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
       if (token.isCancellationRequested) { return; }
 
       try {
-        return await this.makeStreamingRequest(requestBody, apiKey, progress, token, timeoutSeconds);
+        return await this.makeStreamingRequest(requestBody, apiKey, progress, token, timeoutSeconds, quietHttpErrors);
       } catch (err: any) {
         lastError = err;
 
@@ -747,6 +859,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     token: vscode.CancellationToken,
     timeoutSeconds: number,
+    quietHttpErrors = false,
   ): Promise<void> {
     const bodyData = JSON.stringify(requestBody);
     const apiEndpoint = getConfig<string>('apiEndpoint', 'https://openrouter.ai/api/v1');
@@ -809,10 +922,10 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
               error.details = fullError;
 
               // Errors the caller can recover from (guardrail strip, max_tokens
-              // refit) stay off the response stream until that retry has also
-              // failed — otherwise a successful retry is preceded by a scary
-              // error dump.
-              if (!isGuardrail && affordable === undefined) {
+              // refit, retry without web search) stay off the response stream
+              // until that retry has also failed — otherwise a successful retry
+              // is preceded by a scary error dump.
+              if (!isGuardrail && affordable === undefined && !quietHttpErrors) {
                 progress.report(new vscode.LanguageModelTextPart(friendly + '\n\nDetails: ' + fullError));
                 error.reported = true;
               }
@@ -829,6 +942,32 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
           // Characters streamed back, for a usage estimate when the provider
           // ends the stream without a usage chunk.
           let streamedChars = 0;
+          // The model and upstream provider OpenRouter actually used (differs from
+          // requestBody.model for routers such as openrouter/auto)
+          let servedModel: string | undefined;
+          let servedProvider: string | undefined;
+          // Web search results cited in this answer (url_citation annotations)
+          const citations = new Map<string, UrlCitation>();
+          // DeepSeek models sometimes write a tool call as DSML markup in the
+          // text instead of tool_calls deltas; recover it when tools were offered.
+          const functionTools = (requestBody.tools ?? []).filter((t: any) => t?.type === 'function');
+          const dsml = functionTools.length ? new DsmlStreamFilter(paramTypesFromTools(functionTools)) : undefined;
+          const flushDsml = () => {
+            if (!dsml) { return; }
+            const { text, calls } = dsml.flush();
+            if (text) { progress.report(new vscode.LanguageModelTextPart(text)); }
+            for (const call of calls) {
+              const id = `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
+              Logger.info(`Emitting tool call recovered from DSML text: ${call.name} (${id})`);
+              progress.report(new vscode.LanguageModelToolCallPart(id, call.name, call.input));
+            }
+          };
+          let sourcesReported = false;
+          const reportSources = () => {
+            if (sourcesReported || citations.size === 0 || !getConfig<boolean>('webSearch.showSources', true)) { return; }
+            sourcesReported = true;
+            progress.report(new vscode.LanguageModelTextPart(formatSources(citations.values())));
+          };
 
           res.on('data', (chunk) => {
             buffer += chunk.toString();
@@ -842,6 +981,8 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
               const dataStr = trimmed.slice(6).trim();
               if (dataStr === '[DONE]') {
                 // Emit any remaining tool calls (some models send finish_reason before [DONE])
+                flushDsml();
+                reportSources();
                 this.emitPendingToolCalls(pendingToolCalls, progress);
                 continue;
               }
@@ -853,6 +994,8 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
 
                 // Capture usage stats (some providers send usage in stream chunks)
                 if (json.usage) { usageData = json.usage; }
+                if (typeof json.model === 'string' && json.model) { servedModel = json.model; }
+                if (typeof json.provider === 'string' && json.provider) { servedProvider = json.provider; }
 
                 // ── Thinking / Reasoning content ──
                 // Models like Claude 3.5/4, DeepSeek-R1, Qwen3 return reasoning
@@ -866,7 +1009,13 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
                 // ── Text content ──
                 if (delta?.content) {
                   streamedChars += delta.content.length;
-                  progress.report(new vscode.LanguageModelTextPart(delta.content));
+                  const visible = dsml ? dsml.push(delta.content) : delta.content;
+                  if (visible) { progress.report(new vscode.LanguageModelTextPart(visible)); }
+                }
+
+                // ── Web search sources ──
+                if (delta?.annotations) {
+                  collectCitations(citations, delta.annotations);
                 }
 
                 // ── Tool call deltas (streamed incrementally) ──
@@ -887,6 +1036,10 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
                 }
 
                 // When finish_reason indicates tool calls are complete, emit them
+                if (finishReason) {
+                  flushDsml();
+                  reportSources();
+                }
                 if (finishReason === 'tool_calls') {
                   this.emitPendingToolCalls(pendingToolCalls, progress);
                 }
@@ -898,10 +1051,12 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
 
           res.on('end', () => {
             // Emit any remaining tool calls that weren't emitted
+            flushDsml();
+            reportSources();
             this.emitPendingToolCalls(pendingToolCalls, progress);
 
             // Update usage stats in status bar
-            if (usageData) { this.updateUsageStats(usageData, requestBody.model); }
+            this.updateUsageStats(usageData, requestBody.model, servedModel, servedProvider);
 
             // Feed Copilot's Context Window indicator (it shows 0 otherwise).
             if (!token.isCancellationRequested) {
@@ -1069,27 +1224,51 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     }
   }
 
-  /** Update the status bar with token usage and dollar cost from the latest request. */
-  private updateUsageStats(usage: any, modelId: string): void {
+  /**
+   * Update the status bar with token usage, dollar cost and the model that
+   * actually answered (`servedModel`/`servedProvider` from the stream).
+   */
+  private updateUsageStats(
+    usage: any,
+    modelId: string,
+    servedModel?: string,
+    servedProvider?: string,
+  ): void {
+    const requested = this.cache.getModel(modelId);
+    const requestedIsRouter = this.hasVariablePricing(requested);
+    const served = describeServedModel(modelId, servedModel, servedProvider, requestedIsRouter);
+    const servedText = served.served
+      ? ` → ${served.served}${served.provider ? ` via ${served.provider}` : ''}`
+      : served.provider ? ` via ${served.provider}` : '';
+
+    if (!usage) {
+      if (servedText) { Logger.info(`Served [${modelId}]${servedText}`); }
+      return;
+    }
+
     const prompt = usage.prompt_tokens || 0;
     const completion = usage.completion_tokens || 0;
     const total = usage.total_tokens || prompt + completion;
     // OpenRouter reports cache hits under prompt_tokens_details.cached_tokens
     const cached = usage.prompt_tokens_details?.cached_tokens || 0;
 
-    // Calculate dollar cost using model pricing from cache
-    const model = this.cache.getModel(modelId);
+    // Prefer the cost OpenRouter billed; otherwise price the tokens with the
+    // model that answered (a router's own price is "varies").
     let costText = '';
     let costTooltip = '';
-    if (model) {
-      const inputCost = (prompt / 1_000_000) * model.pricing.promptPerMillion;
-      const outputCost = (completion / 1_000_000) * model.pricing.completionPerMillion;
+    const pricedBy = (served.served && this.cache.getModel(served.served)) || requested;
+    if (typeof usage.cost === 'number') {
+      costText = usage.cost > 0 ? ` · $${usage.cost.toFixed(6)}` : ' · Free';
+      costTooltip = `\nCost: $${usage.cost.toFixed(6)} (billed by OpenRouter)`;
+    } else if (pricedBy && !this.hasVariablePricing(pricedBy)) {
+      const inputCost = (prompt / 1_000_000) * pricedBy.pricing.promptPerMillion;
+      const outputCost = (completion / 1_000_000) * pricedBy.pricing.completionPerMillion;
       const totalCost = inputCost + outputCost;
 
       if (totalCost > 0) {
         costText = ` · $${totalCost.toFixed(6)}`;
         costTooltip = `\nCost: $${inputCost.toFixed(6)} input + $${outputCost.toFixed(6)} output = $${totalCost.toFixed(6)}`;
-        costTooltip += `\nPricing: $${model.pricing.promptPerMillion.toFixed(2)}/M input, $${model.pricing.completionPerMillion.toFixed(2)}/M output`;
+        costTooltip += `\nPricing: $${pricedBy.pricing.promptPerMillion.toFixed(2)}/M input, $${pricedBy.pricing.completionPerMillion.toFixed(2)}/M output`;
       } else {
         costText = ' · Free';
         costTooltip = '\nCost: Free model';
@@ -1097,14 +1276,26 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     }
 
     const cachedText = cached > 0 ? ` (${cached} cached)` : '';
-    Logger.info(`Usage [${modelId}]: ${prompt} prompt${cachedText} + ${completion} completion = ${total} total tokens${costText}`);
+    const searches = usage.server_tool_use_details?.web_search_requests ?? usage.server_tool_use?.web_search_requests ?? 0;
+    const searchText = searches > 0 ? `, ${searches} web search${searches === 1 ? '' : 'es'}` : '';
+    Logger.info(`Usage [${modelId}${servedText}]: ${prompt} prompt${cachedText} + ${completion} completion = ${total} total tokens${costText}${searchText}`);
 
     if (this._usageStatusBar) {
-      this._usageStatusBar.text = `$(pulse) ${total} tokens (${prompt}↑ ${completion}↓)${costText}`;
+      const inline = served.showInline && served.served ? ` · ${shortModelName(served.served)}` : '';
+      this._usageStatusBar.text = `$(pulse) ${total} tokens (${prompt}↑ ${completion}↓)${costText}${inline}`;
       this._usageStatusBar.tooltip =
-        `Last request: ${prompt} input${cachedText} + ${completion} output = ${total} total tokens${costTooltip}\nModel: ${modelId}`;
+        `Last request: ${prompt} input${cachedText} + ${completion} output = ${total} total tokens${costTooltip}` +
+        `\nModel: ${modelId}` +
+        (served.served ? `\nAnswered by: ${served.served}` : '') +
+        (served.provider ? `\nProvider: ${served.provider}` : '') +
+        (searches > 0 ? `\nWeb searches: ${searches}` : '');
       this._usageStatusBar.show();
     }
+  }
+
+  /** Routers are billed at the price of the model they pick; caches from before 1.2.1 hold them as negative prices. */
+  private hasVariablePricing(model: ProcessedModel | undefined): boolean {
+    return !!model && (!!model.variablePricing || model.pricing.promptPerMillion < 0 || model.pricing.completionPerMillion < 0);
   }
 
   // ────────────────────────────────────────────────────────────────────────────
@@ -1249,7 +1440,9 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
           );
           totalTokens += 10; // Overhead for tool call JSON structure
         } else if (this.isToolResultPart(part)) {
-          totalTokens += this.estimateTokens(this.extractTextFromParts(part.content));
+          const { text: resultText, images } = flattenToolResultContent(part.content);
+          totalTokens += this.estimateTokens(resultText);
+          totalTokens += images.length * 765; // Same per-image estimate as below
           totalTokens += 5; // Overhead for tool result structure
         } else if (this.isImageDataPart(part)) {
           // Images: rough estimate — most vision models use ~85 (low-res) to ~765 (high-res) tokens
