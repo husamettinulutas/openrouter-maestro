@@ -18,6 +18,7 @@ import {
 } from './shared';
 import { Logger } from '../utils/logger';
 import { OPENROUTER_APP_TITLE, OPENROUTER_APP_URL } from '../utils/branding';
+import { codexContextLimits } from '../utils/usage';
 
 /** Env var Codex reads the OpenRouter key from (via env_key in config.toml). */
 export const OPENROUTER_ENV_KEY = 'OPENROUTER_API_KEY';
@@ -44,6 +45,16 @@ interface CodexSnapshot {
   previousReasoningSummaryLine?: string;
   /** Previous top-level `model_supports_reasoning_summaries = ...` line (undefined = absent). */
   previousSupportsReasoningSummariesLine?: string;
+  /** Previous top-level `model_context_window = ...` line (undefined = absent). */
+  previousContextWindowLine?: string;
+  /** Previous top-level `model_auto_compact_token_limit = ...` line (undefined = absent). */
+  previousAutoCompactLine?: string;
+  /**
+   * True once the two context lines above were captured. Snapshots taken by
+   * Maestro ≤1.2.1 predate them; those versions never wrote the keys, so the
+   * values in the file at the next apply are still the user's own.
+   */
+  contextLinesRecorded?: boolean;
   /**
    * Value the OPENROUTER_API_KEY user environment variable had before Maestro
    * first set it (null = it did not exist). Only recorded on Windows, where
@@ -67,6 +78,8 @@ const MANAGED_TOP_LEVEL_KEYS = [
   'model_reasoning_effort',
   'model_reasoning_summary',
   'model_supports_reasoning_summaries',
+  'model_context_window',
+  'model_auto_compact_token_limit',
 ] as const;
 
 /**
@@ -328,10 +341,29 @@ export class CodexIntegration implements AgentIntegration {
         previousSupportsReasoningSummariesLine: existing
           ? this.findTopLevelLine(existing, 'model_supports_reasoning_summaries')
           : undefined,
+        previousContextWindowLine: existing ? this.findTopLevelLine(existing, 'model_context_window') : undefined,
+        previousAutoCompactLine: existing
+          ? this.findTopLevelLine(existing, 'model_auto_compact_token_limit')
+          : undefined,
+        contextLinesRecorded: true,
         previousUserEnvKey:
           process.platform === 'win32' ? await this.readUserEnv(OPENROUTER_ENV_KEY) : undefined,
       };
       await this.globalState.update(SNAPSHOT_KEY, snapshot);
+    } else {
+      // Upgrade a pre-1.3.0 snapshot: record the user's own context lines
+      // before this apply strips them (older Maestro never wrote these keys).
+      const snapshot = this.globalState.get<CodexSnapshot>(SNAPSHOT_KEY)!;
+      if (!snapshot.contextLinesRecorded) {
+        await this.globalState.update(SNAPSHOT_KEY, {
+          ...snapshot,
+          previousContextWindowLine: existing ? this.findTopLevelLine(existing, 'model_context_window') : undefined,
+          previousAutoCompactLine: existing
+            ? this.findTopLevelLine(existing, 'model_auto_compact_token_limit')
+            : undefined,
+          contextLinesRecorded: true,
+        });
+      }
     }
 
     // 1) Clean up: legacy marker comments, any existing openrouter provider
@@ -372,10 +404,19 @@ export class CodexIntegration implements AgentIntegration {
       : 'show_raw_agent_reasoning = true\n' +
         'model_reasoning_effort = "high"\n' +
         'model_reasoning_summary = "auto"\n';
+    // Codex knows no OpenRouter slug, so it assumes a 272K window: the
+    // "context left" meter is wrong and auto-compaction never fires for
+    // smaller models. Declare the model's real window and a compact threshold.
+    const limits = codexContextLimits(options?.contextLength);
+    const contextLines = limits
+      ? `model_context_window = ${limits.contextWindow}\n` +
+        `model_auto_compact_token_limit = ${limits.autoCompactTokenLimit}\n`
+      : '';
     content =
       `model = "${tomlEscape(modelId)}"\n` +
       `model_provider = "${PROVIDER_ID}"\n` +
       reasoningLines +
+      contextLines +
       (content.startsWith('\n') ? '' : '\n') +
       content;
 
@@ -516,6 +557,8 @@ export class CodexIntegration implements AgentIntegration {
         snapshot?.previousReasoningEffortLine,
         snapshot?.previousReasoningSummaryLine,
         snapshot?.previousSupportsReasoningSummariesLine,
+        snapshot?.previousContextWindowLine,
+        snapshot?.previousAutoCompactLine,
       ].filter((l): l is string => l !== undefined);
       if (restoredLines.length > 0) {
         content = restoredLines.join('\n') + '\n' + (content.startsWith('\n') ? content.slice(1) : content);

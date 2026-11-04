@@ -90,7 +90,8 @@ Maestro registers a VS Code language-model provider (vendor `openrouter-maestro`
 - **reasoning / thinking** content rendering,
 - automatic **prompt caching** (`cache_control`), which cuts Anthropic input costs sharply in agent mode,
 - **base64 sanitization**, so long encoded blobs don't trip OpenRouter's guardrails,
-- retry with backoff on 429/5xx, a request timeout, and a status-bar token/cost readout.
+- retry with backoff on 429/5xx, a request timeout, and a status-bar token/cost readout,
+- **context usage in Copilot Chat**: the real token counts OpenRouter returns are passed to Copilot, so the chat's Context Window indicator fills in instead of staying at 0 (needs VS Code 1.120 or newer).
 
 </details>
 
@@ -136,6 +137,8 @@ model_provider = "openrouter"
 show_raw_agent_reasoning = true       # written for reasoning-capable models
 model_reasoning_effort = "high"       # minimal|low|medium|high|xhigh
 model_reasoning_summary = "auto"
+model_context_window = <model context, max 272000>  # Codex assumes 272K for ids it doesn't know
+model_auto_compact_token_limit = <85% of that>     # so compaction fires before the window is full
 
 [model_providers.openrouter]
 name = "OpenRouter"

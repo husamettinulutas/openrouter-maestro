@@ -3,6 +3,17 @@
 All notable changes to **OpenRouter Maestro** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.0]
+
+**Copilot Chat now shows how much context you have used** ([#2](https://github.com/husamettinulutas/openrouter-maestro/issues/2)).
+
+- **The Context Window indicator in Copilot Chat now fills in for OpenRouter models.** Before, it always read *0 tokens*. After each response, Maestro passes the token counts OpenRouter returned (prompt, completion, cached and reasoning tokens) to Copilot, so you can see how full the window is and compact in time. This needs VS Code / Copilot Chat **1.120 or newer**, the first release that reads usage from third-party models. Older versions ignore it.
+- If a provider ends the stream without usage data (for example with `openrouterMaestro.enableStreamUsage` turned off), Maestro reports an estimate so the indicator still moves.
+- **Codex now knows the model's real context window.** Codex doesn't recognise OpenRouter model ids, so it assumed a 272K window for every one. Its "context left" readout was wrong for smaller models, and auto-compaction only fired after the window was already full. Activating a model now also writes `model_context_window` (the model's context length, capped at the 272K Codex allows for unknown models) and `model_auto_compact_token_limit` (85% of it). Switching back to Codex's own model removes both keys and puts back any values you had set yourself.
+- Claude Code needed no change. It reads usage from OpenRouter's Anthropic-format responses on its own, and Maestro already sets `CLAUDE_CODE_MAX_CONTEXT_TOKENS` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
+
+> Re-activate your Codex model once (or switch to another one) to write the new keys, then reload the window.
+
 ## [1.2.1]
 
 - Ships the 1.2.0 redesign together with the 1.1.1 fixes: 402 auto-recovery on a low balance, the `openrouterMaestro.claudeCode.maxOutputTokens` and `openrouterMaestro.enableStreamUsage` settings, tool-argument validation and the 900K `maxInputTokens` clamp. No other changes.
