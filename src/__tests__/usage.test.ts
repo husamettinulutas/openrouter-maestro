@@ -2,7 +2,9 @@ import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
 import {
   CODEX_FALLBACK_CONTEXT_WINDOW,
+  autoCompactPercent,
   codexContextLimits,
+  copilotCompactInputTokens,
   estimatedUsage,
   normalizeUsage,
 } from '../utils/usage';
@@ -73,5 +75,42 @@ describe('codexContextLimits', () => {
   it('returns undefined for an unknown window', () => {
     assert.equal(codexContextLimits(undefined), undefined);
     assert.equal(codexContextLimits(0), undefined);
+  });
+
+  it('uses the chosen compaction point instead of 85%', () => {
+    assert.deepEqual(codexContextLimits(128_000, 50), {
+      contextWindow: 128_000,
+      autoCompactTokenLimit: 64_000,
+    });
+  });
+});
+
+describe('autoCompactPercent', () => {
+  it('treats empty, zero and non-numbers as unset', () => {
+    assert.equal(autoCompactPercent(null), undefined);
+    assert.equal(autoCompactPercent(undefined), undefined);
+    assert.equal(autoCompactPercent(0), undefined);
+    assert.equal(autoCompactPercent('60'), undefined);
+    assert.equal(autoCompactPercent(Number.NaN), undefined);
+  });
+
+  it('rounds and clamps to 10–95', () => {
+    assert.equal(autoCompactPercent(60.4), 60);
+    assert.equal(autoCompactPercent(3), 10);
+    assert.equal(autoCompactPercent(100), 95);
+  });
+});
+
+describe('copilotCompactInputTokens', () => {
+  it('keeps the safe default when no point is chosen', () => {
+    assert.equal(copilotCompactInputTokens(128_000, undefined, 100_800), 100_800);
+  });
+
+  it('lowers maxInputTokens to the chosen share of the window', () => {
+    assert.equal(copilotCompactInputTokens(128_000, 50, 100_800), 64_000);
+  });
+
+  it('never goes above the safe default', () => {
+    assert.equal(copilotCompactInputTokens(128_000, 95, 100_800), 100_800);
   });
 });

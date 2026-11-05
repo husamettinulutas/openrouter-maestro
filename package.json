@@ -2,7 +2,7 @@
   "name": "openrouter-maestro",
   "displayName": "OpenRouter Maestro",
   "description": "One extension to run OpenRouter models everywhere: native Copilot Chat provider, Claude Code launcher/config manager, and OpenAI Codex CLI/IDE provider setup. Browse, filter, and apply 500+ models with pricing and capability info.",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "publisher": "husamettinulutas",
   "author": {
     "name": "Hüsamettin Ulutaş",
@@ -289,6 +289,16 @@
           "default": null,
           "description": "Override the maxInputTokens reported to VS Code. Lower values trigger conversation compaction earlier, preventing large request body errors (invalid_json). Leave empty to auto-calculate from model's context window.",
           "minimum": 8192
+        },
+        "openrouterMaestro.autoCompactPercent": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "default": null,
+          "minimum": 10,
+          "maximum": 95,
+          "markdownDescription": "Compact the conversation once it fills this share of the model's context window (10–95%). Applies to Copilot Chat, Claude Code and Codex. Lower values keep the context smaller and compact more often. Leave empty to use each agent's default. In Copilot Chat it can only make compaction happen earlier than the default (about 80% of the window, less room for output), and `#openrouterMaestro.maxInputTokensOverride#` takes precedence when set."
         },
         "openrouterMaestro.defaultReasoningEffort": {
           "type": [

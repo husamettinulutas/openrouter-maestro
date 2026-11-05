@@ -3,6 +3,16 @@
 All notable changes to **OpenRouter Maestro** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.4]
+
+**Choose when the conversation compacts** ([#3](https://github.com/husamettinulutas/openrouter-maestro/issues/3)).
+
+- **New setting `openrouterMaestro.autoCompactPercent`.** Set it to a share of the context window (10–95). The conversation compacts once it gets that full, in Copilot Chat, Claude Code and Codex alike. A lower value keeps the context smaller and compacts more often. Left empty, each agent keeps its default point.
+  - **Copilot Chat:** Maestro reports a smaller `maxInputTokens`, and Copilot summarizes the conversation once the prompt no longer fits. The summary is written by the model itself and covers the task, progress and next steps, so work continues from it. The setting can only move compaction earlier than the default (about 80% of the window, less room for the reply). A later point could let a prompt be rejected before Copilot compacts it. `openrouterMaestro.maxInputTokensOverride` still wins when it is set.
+  - **Claude Code:** writes `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`. With the setting empty, any value you had before Maestro is kept.
+  - **Codex:** sets `model_auto_compact_token_limit` to that share of `model_context_window` instead of the default 85%.
+- **Changes apply right away.** Changing the setting refreshes Copilot's models and rewrites the Claude Code and Codex configs for the model that is active in each. A Claude Code or Codex session that is already running picks it up when it restarts. Changing `maxInputTokensOverride` now also refreshes Copilot's models without a reload.
+
 ## [1.3.3]
 
 **Copilot Chat now shows how much context you have used** ([#2](https://github.com/husamettinulutas/openrouter-maestro/issues/2)).

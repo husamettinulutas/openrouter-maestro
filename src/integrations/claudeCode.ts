@@ -7,6 +7,7 @@ import { IntegrationStatus } from '../types/models';
 import { backupOnce, readJsonFile, sanitizeModelId, writeJsonFileAtomic } from './shared';
 import { Logger } from '../utils/logger';
 import { OPENROUTER_APP_TITLE, OPENROUTER_APP_URL } from '../utils/branding';
+import { autoCompactPercent } from '../utils/usage';
 
 /**
  * OpenRouter's Anthropic-compatible endpoint ("Anthropic skin").
@@ -32,6 +33,7 @@ const MANAGED_ENV_KEYS = [
   'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
   'CLAUDE_CODE_MAX_CONTEXT_TOKENS',
   'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+  'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE',
   'CLAUDE_CODE_MAX_OUTPUT_TOKENS',
   'ANTHROPIC_CUSTOM_HEADERS',
 ] as const;
@@ -211,6 +213,21 @@ export class ClaudeCodeIntegration implements AgentIntegration {
     } else {
       delete env.CLAUDE_CODE_MAX_CONTEXT_TOKENS;
       delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    }
+    // A compaction point picked in openrouterMaestro.autoCompactPercent. With
+    // none set, put back whatever the user had before Maestro touched it.
+    const compactPercent = autoCompactPercent(
+      vscode.workspace.getConfiguration('openrouterMaestro').get('autoCompactPercent')
+    );
+    if (compactPercent !== undefined) {
+      env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = String(compactPercent);
+    } else {
+      const previous = this.globalState.get<ClaudeSnapshot>(SNAPSHOT_KEY)?.previousEnv?.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+      if (previous !== undefined) {
+        env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = previous;
+      } else {
+        delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+      }
     }
     // Claude Code reserves its default 64k max_tokens on EVERY request, and
     // OpenRouter's pre-flight check rejects with 402 when

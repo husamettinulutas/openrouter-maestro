@@ -115,6 +115,7 @@ OpenRouter natively speaks the **Anthropic Messages API** (`POST https://openrou
     "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",      // beta request fields 400 on non-Anthropic gateways
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "<model context>", // so "prompt is too long" can't beat compaction to it
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "<~80% of context>",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "<autoCompactPercent>", // only when that setting is set
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "<min(model max, 32000)>"
   }
 }
@@ -138,7 +139,7 @@ show_raw_agent_reasoning = true       # written for reasoning-capable models
 model_reasoning_effort = "high"       # minimal|low|medium|high|xhigh
 model_reasoning_summary = "auto"
 model_context_window = <model context, max 272000>  # Codex assumes 272K for ids it doesn't know
-model_auto_compact_token_limit = <85% of that>     # so compaction fires before the window is full
+model_auto_compact_token_limit = <85% of that>     # or autoCompactPercent; compaction fires before the window is full
 
 [model_providers.openrouter]
 name = "OpenRouter"
@@ -196,6 +197,8 @@ VS Code's built-in BYOK has included OpenRouter since 2026, but it hides `:free`
 | `openrouterMaestro.defaultReasoningEffort` | *(catalog default)* | Fallback thinking effort (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`); the Copilot picker overrides it per session |
 | `openrouterMaestro.defaultTemperature` / `defaultMaxTokens` | *(model default)* | Copilot request parameters |
 | `openrouterMaestro.requestTimeoutSeconds` / `maxRetries` | `60` / `3` | Copilot request resilience |
+| `openrouterMaestro.autoCompactPercent` | *(each agent's default)* | Compact once the conversation fills this share of the context window (10–95). Applies to Copilot Chat, Claude Code and Codex; in Copilot it can only compact earlier than the default |
+| `openrouterMaestro.maxInputTokensOverride` | *(auto)* | Fixed `maxInputTokens` for Copilot; wins over `autoCompactPercent` |
 | `openrouterMaestro.cache.ttlMinutes` | `60` | Model-list cache TTL |
 | `openrouterMaestro.logLevel` | `info` | Output-channel verbosity |
 | `openrouterMaestro.utilityModel` | *(none)* | OpenRouter model Copilot uses for chat titles, commit messages and edit repair; set it with the command |

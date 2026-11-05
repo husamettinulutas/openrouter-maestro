@@ -18,7 +18,7 @@ import {
 } from './shared';
 import { Logger } from '../utils/logger';
 import { OPENROUTER_APP_TITLE, OPENROUTER_APP_URL } from '../utils/branding';
-import { codexContextLimits } from '../utils/usage';
+import { autoCompactPercent, codexContextLimits } from '../utils/usage';
 
 /** Env var Codex reads the OpenRouter key from (via env_key in config.toml). */
 export const OPENROUTER_ENV_KEY = 'OPENROUTER_API_KEY';
@@ -407,7 +407,10 @@ export class CodexIntegration implements AgentIntegration {
     // Codex knows no OpenRouter slug, so it assumes a 272K window: the
     // "context left" meter is wrong and auto-compaction never fires for
     // smaller models. Declare the model's real window and a compact threshold.
-    const limits = codexContextLimits(options?.contextLength);
+    const limits = codexContextLimits(
+      options?.contextLength,
+      autoCompactPercent(vscode.workspace.getConfiguration('openrouterMaestro').get('autoCompactPercent')),
+    );
     const contextLines = limits
       ? `model_context_window = ${limits.contextWindow}\n` +
         `model_auto_compact_token_limit = ${limits.autoCompactTokenLimit}\n`

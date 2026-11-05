@@ -17,7 +17,14 @@ import {
   buildThinkingEffortSchema,
   resolveReasoningEffort,
 } from '../utils/reasoningEffort';
-import { COPILOT_USAGE_MIME, CopilotUsage, estimatedUsage, normalizeUsage } from '../utils/usage';
+import {
+  COPILOT_USAGE_MIME,
+  CopilotUsage,
+  autoCompactPercent,
+  copilotCompactInputTokens,
+  estimatedUsage,
+  normalizeUsage,
+} from '../utils/usage';
 
 // ─── Configuration helper ────────────────────────────────────────────────────
 
@@ -1382,7 +1389,8 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
    * 10% safety margin. This ensures VS Code triggers conversation compaction
    * before request bodies become too large and cause invalid_json errors.
    *
-   * Users can override this via the `maxInputTokensOverride` setting.
+   * Users can override this via the `maxInputTokensOverride` setting, or
+   * compact earlier with `autoCompactPercent` (a share of the context window).
    */
   private calculateMaxInputTokens(
     contextLength: number | undefined,
@@ -1399,7 +1407,11 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     const netInput = ctx - output;
     // Apply 10% safety margin
     const safetyMargin = Math.floor(netInput * 0.10);
-    const result = netInput - safetyMargin;
+    const result = copilotCompactInputTokens(
+      ctx,
+      autoCompactPercent(getConfig<number | null>('autoCompactPercent', null)),
+      netInput - safetyMargin,
+    );
 
     // Clamp to sane bounds. The upper bound matters for million-token models:
     // reporting the full window makes VS Code think compaction is never needed,

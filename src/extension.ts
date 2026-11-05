@@ -25,6 +25,35 @@ async function toggleSetting(key: string, on: string, off: string): Promise<void
 }
 
 /**
+ * Re-apply the OpenRouter model that is active in Claude Code and Codex, so a
+ * changed setting that lives in their config files (the compaction point)
+ * takes effect without re-activating the model by hand.
+ */
+async function reapplyActiveAgentModels(
+  integrations: AgentIntegration[],
+  secrets: SecretsManager,
+  cache: ModelCache,
+): Promise<void> {
+  const apiKey = await secrets.getApiKey();
+  if (!apiKey) { return; }
+  for (const integration of integrations) {
+    try {
+      const status = await integration.getStatus();
+      if (!status.active || !status.modelId) { continue; }
+      const meta = cache.getModel(status.modelId);
+      await integration.apply(status.modelId, apiKey, {
+        contextLength: meta?.contextLength,
+        maxOutputTokens: meta?.maxOutputTokens,
+        supportsReasoning: meta?.capabilities?.reasoning,
+      });
+      Logger.info(`Re-applied ${status.modelId} to ${integration.target} for the new compaction point.`);
+    } catch (error) {
+      Logger.error(`Failed to re-apply the model to ${integration.target}`, error);
+    }
+  }
+}
+
+/**
  * Ensure `chat.byokUtilityModelDefault` is configured so Copilot can perform
  * utility tasks with the selected OpenRouter (BYOK) model. Only sets the value
  * when the user has not explicitly configured it, to respect user choice.
@@ -176,8 +205,17 @@ export function activate(context: vscode.ExtensionContext) {
   // The provider offers the utility model to Copilot, so changes must reach it.
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('openrouterMaestro.utilityModel')) {
+      if (
+        e.affectsConfiguration('openrouterMaestro.utilityModel') ||
+        e.affectsConfiguration('openrouterMaestro.maxInputTokensOverride') ||
+        e.affectsConfiguration('openrouterMaestro.autoCompactPercent')
+      ) {
         openRouterProvider.refresh();
+      }
+      // Claude Code and Codex read the compaction point from their own config
+      // files, so rewrite those for the model that is active in each.
+      if (e.affectsConfiguration('openrouterMaestro.autoCompactPercent')) {
+        void reapplyActiveAgentModels(integrations, secrets, cache);
       }
     })
   );
