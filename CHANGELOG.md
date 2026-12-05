@@ -3,6 +3,15 @@
 All notable changes to **OpenRouter Maestro** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.5]
+
+**DeepSeek markup no longer breaks tool calls in Copilot Chat** (reported in [openrouter-copilot-model-manager#5](https://github.com/husamettinulutas/openrouter-copilot-model-manager/issues/5)).
+
+- **Tool arguments with DSML markup glued on are repaired.** DeepSeek models such as `deepseek/deepseek-v4.1-flash` sometimes send a proper tool call but stick markup onto an argument value, for example `"include_completed": "true</｜DSML｜>"`. The tool then rejected the call with *Expected boolean, received string*. Maestro now removes markup from the end of every argument value. A value whose parameter is declared as a boolean, number, integer, array or object is turned into that type. Arguments that the markup made invalid JSON are parsed again without it.
+- **Leaked markup is removed from earlier turns.** Once markup ended up in an earlier reply, it was sent back to the model with every request, and the model copied it until its tool calls stayed broken. Maestro now removes DSML blocks and stray tags from earlier assistant replies and their tool-call arguments before sending them. Your messages are left as they are.
+- Tags with an invisible zero-width character inside them, as in the report, are now recognised too.
+- Claude Code and Codex talk to OpenRouter directly, so this change does not reach them.
+
 ## [1.3.4]
 
 **Choose when the conversation compacts** ([#3](https://github.com/husamettinulutas/openrouter-maestro/issues/3)).

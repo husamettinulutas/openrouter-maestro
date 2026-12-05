@@ -11,7 +11,14 @@ import { flattenToolResultContent } from '../utils/toolResultContent';
 import { describeServedModel, shortModelName } from '../utils/servedModel';
 import { buildWebSearchTool, collectCitations, formatSources, normalizeEngine, UrlCitation } from '../utils/webSearch';
 import { withoutCopilotFetch } from '../utils/toolReplacement';
-import { DsmlStreamFilter, paramTypesFromTools } from '../utils/dsml';
+import {
+  DsmlStreamFilter,
+  paramTypesFromTools,
+  parseToolArguments,
+  repairToolInput,
+  sanitizeDsmlHistory,
+  type ToolParamTypes,
+} from '../utils/dsml';
 import { FETCH_TOOL_NAME } from '../tools/fetchWebPageTool';
 import {
   buildThinkingEffortSchema,
@@ -253,6 +260,13 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
     // Build tool definitions
     const { tools, toolChoice } = this.buildToolDefinitions(this.preferOwnFetchTool(_options, messages));
     const serverTools = this.buildServerTools(model, tools);
+
+    // Leaked DeepSeek markup in earlier turns would be copied by the model in
+    // later ones, so take it out of the history before sending it back.
+    const dsmlCleaned = sanitizeDsmlHistory(formattedMessages, paramTypesFromTools(tools));
+    if (dsmlCleaned > 0) {
+      Logger.info(`Removed leaked DSML markup from ${dsmlCleaned} earlier assistant message(s)`);
+    }
 
     // Resolve thinking effort: Copilot picker → per-model override → global setting → catalog default
     const selectedModels = this.globalState.get<SelectedModel[]>('openrouter-selected-models') || [];
@@ -958,7 +972,8 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
           // DeepSeek models sometimes write a tool call as DSML markup in the
           // text instead of tool_calls deltas; recover it when tools were offered.
           const functionTools = (requestBody.tools ?? []).filter((t: any) => t?.type === 'function');
-          const dsml = functionTools.length ? new DsmlStreamFilter(paramTypesFromTools(functionTools)) : undefined;
+          const paramTypes = paramTypesFromTools(functionTools);
+          const dsml = functionTools.length ? new DsmlStreamFilter(paramTypes) : undefined;
           const flushDsml = () => {
             if (!dsml) { return; }
             const { text, calls } = dsml.flush();
@@ -966,7 +981,8 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
             for (const call of calls) {
               const id = `call_${randomUUID().replace(/-/g, '').slice(0, 24)}`;
               Logger.info(`Emitting tool call recovered from DSML text: ${call.name} (${id})`);
-              progress.report(new vscode.LanguageModelToolCallPart(id, call.name, call.input));
+              const { input } = repairToolInput(call.name, call.input, paramTypes);
+              progress.report(new vscode.LanguageModelToolCallPart(id, call.name, input));
             }
           };
           let sourcesReported = false;
@@ -990,7 +1006,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
                 // Emit any remaining tool calls (some models send finish_reason before [DONE])
                 flushDsml();
                 reportSources();
-                this.emitPendingToolCalls(pendingToolCalls, progress);
+                this.emitPendingToolCalls(pendingToolCalls, paramTypes, progress);
                 continue;
               }
 
@@ -1048,7 +1064,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
                   reportSources();
                 }
                 if (finishReason === 'tool_calls') {
-                  this.emitPendingToolCalls(pendingToolCalls, progress);
+                  this.emitPendingToolCalls(pendingToolCalls, paramTypes, progress);
                 }
               } catch (_e) {
                 // Ignore JSON parse errors for partial SSE chunks
@@ -1060,7 +1076,7 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
             // Emit any remaining tool calls that weren't emitted
             flushDsml();
             reportSources();
-            this.emitPendingToolCalls(pendingToolCalls, progress);
+            this.emitPendingToolCalls(pendingToolCalls, paramTypes, progress);
 
             // Update usage stats in status bar
             this.updateUsageStats(usageData, requestBody.model, servedModel, servedProvider);
@@ -1156,24 +1172,29 @@ export class OpenRouterChatProvider implements vscode.LanguageModelChatProvider 
    */
   private emitPendingToolCalls(
     pendingToolCalls: Map<number, { id: string; name: string; arguments: string }>,
+    paramTypes: ToolParamTypes,
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   ): void {
     if (pendingToolCalls.size === 0) { return; }
 
     for (const [, tc] of pendingToolCalls) {
       if (!tc.name) { continue; }
-      try {
-        const args = tc.arguments ? JSON.parse(tc.arguments) : {};
+      // DeepSeek models sometimes glue DSML markup into an argument value
+      // ("true</｜DSML｜>"); take it out and restore the declared type.
+      const parsed = parseToolArguments(tc.arguments);
+      if (parsed) {
+        const { input, changed } = repairToolInput(tc.name, parsed, paramTypes);
+        if (changed) { Logger.info(`Repaired the arguments of ${tc.name}: ${tc.arguments}`); }
         Logger.info(`Emitting tool call: ${tc.name} (${tc.id})`);
-        progress.report(new vscode.LanguageModelToolCallPart(tc.id, tc.name, args));
-      } catch (e) {
-        Logger.error(`Failed to parse tool call arguments for ${tc.name}: ${tc.arguments}`, e);
-        // Try to emit with raw arguments as a fallback
-        try {
-          progress.report(new vscode.LanguageModelToolCallPart(tc.id, tc.name, { _raw: tc.arguments }));
-        } catch {
-          // Give up on this tool call
-        }
+        progress.report(new vscode.LanguageModelToolCallPart(tc.id, tc.name, input));
+        continue;
+      }
+      Logger.error(`Failed to parse tool call arguments for ${tc.name}: ${tc.arguments}`);
+      // Try to emit with raw arguments as a fallback
+      try {
+        progress.report(new vscode.LanguageModelToolCallPart(tc.id, tc.name, { _raw: tc.arguments }));
+      } catch {
+        // Give up on this tool call
       }
     }
     pendingToolCalls.clear();

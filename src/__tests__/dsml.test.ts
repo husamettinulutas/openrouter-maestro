@@ -1,6 +1,14 @@
 import { strict as assert } from 'node:assert';
 import { describe, it } from 'node:test';
-import { DsmlStreamFilter, paramTypesFromTools } from '../utils/dsml';
+import {
+  DsmlStreamFilter,
+  paramTypesFromTools,
+  parseToolArguments,
+  repairToolInput,
+  sanitizeDsmlHistory,
+  stripDsmlMarkup,
+  stripTrailingMarkup,
+} from '../utils/dsml';
 
 /** Feed `text` to a filter in chunks of `size` characters, then flush. */
 function run(text: string, size = text.length, filter = new DsmlStreamFilter()) {
@@ -144,5 +152,145 @@ describe('paramTypesFromTools', () => {
     assert.deepEqual([...types.keys()], ['f']);
     assert.equal(types.get('f')?.get('a'), 'string');
     assert.equal(types.get('f')?.get('b'), 'number');
+  });
+});
+
+const ZWSP = String.fromCharCode(0x200b);
+const TODO_TOOLS = paramTypesFromTools([{
+  type: 'function',
+  function: {
+    name: 'manage_todo_list',
+    parameters: {
+      type: 'object',
+      properties: {
+        include_completed: { type: 'boolean' },
+        limit: { type: 'integer' },
+        ids: { type: 'array' },
+        title: { type: 'string' },
+      },
+    },
+  },
+}]);
+
+describe('stripTrailingMarkup', () => {
+  it('takes markup glued to the end of a value out', () => {
+    assert.equal(stripTrailingMarkup('true</｜DSML｜>'), 'true');
+    assert.equal(stripTrailingMarkup(`true</｜${ZWSP}DSML｜>`), 'true');
+    assert.equal(stripTrailingMarkup('Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n'), 'Paris');
+    assert.equal(stripTrailingMarkup('x<|DSML|parameter>'), 'x');
+    assert.equal(stripTrailingMarkup('done<｜tool▁call▁end｜><｜tool▁calls▁end｜>'), 'done');
+  });
+
+  it('leaves markup that is not at the end, and ordinary text, alone', () => {
+    const code = 'const TAG = "<｜DSML｜invoke>";\nexport {};\n';
+    assert.equal(stripTrailingMarkup(code), code);
+    assert.equal(stripTrailingMarkup('| a | b |\n'), '| a | b |\n');
+    assert.equal(stripTrailingMarkup('a < b || c > d'), 'a < b || c > d');
+  });
+});
+
+describe('repairToolInput', () => {
+  it('strips the markup and restores the declared type', () => {
+    const { input, changed } = repairToolInput('manage_todo_list', {
+      include_completed: `true</｜${ZWSP}DSML｜>`,
+      limit: '5</｜DSML｜parameter>',
+      ids: '[1, 2]</｜DSML｜>',
+      title: 'Fix it</｜DSML｜>',
+    }, TODO_TOOLS);
+    assert.equal(changed, true);
+    assert.deepEqual(input, { include_completed: true, limit: 5, ids: [1, 2], title: 'Fix it' });
+  });
+
+  it('cleans strings nested in arrays and objects', () => {
+    const { input } = repairToolInput('other', { list: ['a</｜DSML｜>', { b: 'c</｜DSML｜>' }] }, TODO_TOOLS);
+    assert.deepEqual(input, { list: ['a', { b: 'c' }] });
+  });
+
+  it('returns the same object when nothing needs repair', () => {
+    const original = { include_completed: false, title: 'true' };
+    const { input, changed } = repairToolInput('manage_todo_list', original, TODO_TOOLS);
+    assert.equal(changed, false);
+    assert.equal(input, original);
+  });
+
+  it('keeps a string that does not parse as the declared type', () => {
+    const { input } = repairToolInput('manage_todo_list', { include_completed: 'maybe</｜DSML｜>' }, TODO_TOOLS);
+    assert.deepEqual(input, { include_completed: 'maybe' });
+  });
+});
+
+describe('parseToolArguments', () => {
+  it('parses ordinary arguments', () => {
+    assert.deepEqual(parseToolArguments('{"a":1}'), { a: 1 });
+    assert.deepEqual(parseToolArguments(''), {});
+  });
+
+  it('parses arguments that markup made invalid JSON', () => {
+    assert.deepEqual(parseToolArguments('{"all": true</｜DSML｜>}'), { all: true });
+  });
+
+  it('gives up on arguments that are not an object', () => {
+    assert.equal(parseToolArguments('{"a":'), undefined);
+    assert.equal(parseToolArguments('[1]'), undefined);
+  });
+});
+
+describe('stripDsmlMarkup', () => {
+  it('removes whole blocks and stray tags', () => {
+    assert.equal(stripDsmlMarkup(TAGGED), 'Let me check that page.');
+    assert.equal(stripDsmlMarkup('Before\n\n' + BARE + '\n\nAfter'), 'Before\n\nAfter');
+    assert.equal(stripDsmlMarkup('Done.</｜DSML｜invoke>'), 'Done.');
+  });
+
+  it('ends a block that never closes at its last tag', () => {
+    const text = 'Checking.\n<｜DSML｜invoke name="f">\n<｜DSML｜parameter name="a">1</｜DSML｜parameter>\nThen more text.';
+    assert.equal(stripDsmlMarkup(text), 'Checking.\n\nThen more text.');
+  });
+
+  it('returns text without markup unchanged', () => {
+    const text = '| invoke | calls |\n|---|---|\n  indented\n';
+    assert.equal(stripDsmlMarkup(text), text);
+  });
+});
+
+describe('sanitizeDsmlHistory', () => {
+  it('cleans assistant text and tool-call arguments, and nothing else', () => {
+    const messages: any[] = [
+      { role: 'user', content: 'Show <｜DSML｜invoke name="x"> please' },
+      { role: 'assistant', content: 'Sure.\n\n' + BARE },
+      {
+        role: 'assistant',
+        content: '</｜DSML｜function_calls>',
+        tool_calls: [
+          { id: '1', type: 'function', function: { name: 'manage_todo_list', arguments: '{"include_completed":"true</｜DSML｜>"}' } },
+          { id: '2', type: 'function', function: { name: 'manage_todo_list', arguments: '{"include_completed":true}' } },
+        ],
+      },
+      { role: 'assistant', content: [{ type: 'text', text: 'Ok</｜DSML｜>' }] },
+    ];
+    assert.equal(sanitizeDsmlHistory(messages, TODO_TOOLS), 3);
+    assert.equal(messages[0].content, 'Show <｜DSML｜invoke name="x"> please');
+    assert.equal(messages[1].content, 'Sure.');
+    assert.equal(messages[2].content, null);
+    assert.equal(messages[2].tool_calls[0].function.arguments, '{"include_completed":true}');
+    assert.equal(messages[2].tool_calls[1].function.arguments, '{"include_completed":true}');
+    assert.equal(messages[3].content[0].text, 'Ok');
+  });
+
+  it('leaves a clean history untouched', () => {
+    const messages: any[] = [
+      { role: 'assistant', content: 'Hello', tool_calls: [{ id: '1', type: 'function', function: { name: 'f', arguments: '{ "a": 1 }' } }] },
+    ];
+    assert.equal(sanitizeDsmlHistory(messages, TODO_TOOLS), 0);
+    assert.equal(messages[0].tool_calls[0].function.arguments, '{ "a": 1 }');
+  });
+});
+
+describe('DsmlStreamFilter with zero-width characters', () => {
+  it('still recognises the tags', () => {
+    const text = TAGGED.replaceAll('｜DSML', `｜${ZWSP}DSML`);
+    const { shown, calls } = run(text, 3);
+    assert.equal(shown, 'Let me check that page.\n\n');
+    assert.equal(calls.length, 1);
   });
 });

@@ -41,11 +41,15 @@ export function paramTypesFromTools(tools: readonly any[] | undefined): ToolPara
   return result;
 }
 
+// Whitespace, plus the zero-width characters models sometimes put inside the markup.
+const ZERO_WIDTH = String.fromCharCode(0x200b, 0x200c, 0x200d, 0x2060, 0xfeff);
+const S = String.raw`[\s` + ZERO_WIDTH + String.raw`]*`;
+
 // A DSML tag. The full-width bar (｜) works with or without `DSML`; the ASCII
 // bar only as `<|DSML|`, so Markdown tables (`| invoke |`) are left alone.
 const TAG_SOURCE =
-  String.raw`(?:<\s*)?(\/)?\s*(?:｜\s*(?:DSML\s*[｜|]\s*)?|\|\s*DSML\s*[｜|]\s*)(\/)?\s*` +
-  String.raw`(function_calls|tool_calls|calls|invoke|parameter)((?:\s+[\w-]+\s*=\s*"[^"]*")*)\s*\/?\s*(?:>|[｜|])`;
+  String.raw`(?:<${S})?(\/)?${S}(?:｜${S}(?:DSML${S}[｜|]${S})?|\|${S}DSML${S}[｜|]${S})(\/)?${S}` +
+  String.raw`(function_calls|tool_calls|calls|invoke|parameter)((?:\s+[\w-]+\s*=\s*"[^"]*")*)${S}\/?${S}(?:>|[｜|])`;
 const tagRegex = () => new RegExp(TAG_SOURCE, 'g');
 
 const LEGACY_BEGIN = /<｜tool[▁_]calls[▁_]begin｜>/;
@@ -263,4 +267,201 @@ export class DsmlStreamFilter {
     this.calls.push(...calls);
     return '';
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Markup that leaks outside the content text
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A stray piece of markup: a tag that names `DSML` (with or without a tag
+// kind, e.g. a bare `</｜DSML｜>`), any tag `TAG_SOURCE` knows, or a token of
+// the older `<｜tool▁…｜>` form.
+const STRAY_SOURCE =
+  String.raw`<?${S}\/?${S}[｜|]${S}\/?${S}DSML${S}[｜|]${S}\/?${S}` +
+  String.raw`(?:(?:function_calls|tool_calls|calls|invoke|parameter)(?:\s+[\w-]+\s*=\s*"[^"]*")*)?${S}\/?${S}>?` +
+  `|${TAG_SOURCE}` +
+  String.raw`|<｜tool[▁_][a-z▁_]*｜>`;
+const strayRegex = () => new RegExp(STRAY_SOURCE, 'g');
+
+/**
+ * `value` without the markup glued to its end, e.g. `"true</｜DSML｜>"` → `"true"`.
+ * Only trailing markup is taken out, so a value that merely mentions DSML
+ * (a file being written, say) keeps it.
+ */
+export function stripTrailingMarkup(value: string): string {
+  const matches = [...value.matchAll(strayRegex())];
+  let end = value.trimEnd().length;
+  let cut = value.length;
+  for (let i = matches.length - 1; i >= 0; i--) {
+    const m = matches[i];
+    if (value.slice(0, m.index + m[0].length).trimEnd().length !== end) { break; }
+    cut = m.index;
+    end = value.slice(0, cut).trimEnd().length;
+  }
+  return cut === value.length ? value : value.slice(0, end);
+}
+
+/** `value` as the declared JSON Schema type, or `undefined` if it is not one. */
+function asSchemaType(value: string, type: string): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value.trim());
+  } catch {
+    return undefined;
+  }
+  switch (type) {
+    case 'boolean': return typeof parsed === 'boolean' ? parsed : undefined;
+    case 'number': return typeof parsed === 'number' ? parsed : undefined;
+    case 'integer': return Number.isInteger(parsed) ? parsed : undefined;
+    case 'array': return Array.isArray(parsed) ? parsed : undefined;
+    case 'object': return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined;
+    case 'null': return parsed === null ? parsed : undefined;
+    default: return undefined;
+  }
+}
+
+function stripNested(value: unknown): { value: unknown; changed: boolean } {
+  if (typeof value === 'string') {
+    const stripped = stripTrailingMarkup(value);
+    return { value: stripped, changed: stripped !== value };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((v) => { const r = stripNested(v); changed ||= r.changed; return r.value; });
+    return { value: changed ? out : value, changed };
+  }
+  if (value && typeof value === 'object') {
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) { const r = stripNested(v); changed ||= r.changed; out[k] = r.value; }
+    return { value: changed ? out : value, changed };
+  }
+  return { value, changed: false };
+}
+
+/**
+ * Repair the input of a structured tool call. DeepSeek models sometimes glue
+ * DSML markup into an argument value (`"include_completed": "true</｜DSML｜>"`),
+ * and the tool then rejects it ("Expected boolean, received string"). Trailing
+ * markup is taken out of every string, and a top-level string whose parameter
+ * is declared as another type (boolean, number, integer, array, object) is
+ * converted to it when it parses as one. `input` itself is left unchanged.
+ */
+export function repairToolInput(
+  name: string,
+  input: Record<string, unknown>,
+  types: ToolParamTypes,
+): { input: Record<string, unknown>; changed: boolean } {
+  const paramTypes = types.get(name);
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(input)) {
+    let next = stripNested(value).value;
+    const type = paramTypes?.get(key);
+    if (typeof next === 'string' && type && type !== 'string') {
+      const typed = asSchemaType(next, type);
+      if (typed !== undefined) { next = typed; }
+    }
+    if (next !== value) { changed = true; }
+    out[key] = next;
+  }
+  return { input: changed ? out : input, changed };
+}
+
+/**
+ * Parse a tool call's `arguments` JSON. When markup made it invalid JSON
+ * (`{"all": true</｜DSML｜>}`), it is parsed again without the markup.
+ * Returns `undefined` when neither parses to an object.
+ */
+export function parseToolArguments(raw: string): Record<string, unknown> | undefined {
+  const asObject = (text: string) => {
+    const value = text.trim() ? JSON.parse(text) : {};
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  };
+  try {
+    return asObject(raw);
+  } catch {
+    // Retried below without the markup.
+  }
+  const cleaned = raw.replace(strayRegex(), '');
+  if (cleaned === raw) { return undefined; }
+  try {
+    return asObject(cleaned);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * `text` without leaked tool-call markup: whole blocks (a block that never
+ * closes ends at its last tag) and stray tags are removed. Used on earlier
+ * assistant turns, so the model does not see, and copy, its own leaked markup.
+ */
+export function stripDsmlMarkup(text: string): string {
+  if (!findBlockStart(text) && !strayRegex().test(text)) { return text; }
+  let out = '';
+  let rest = text;
+  for (let start = findBlockStart(rest); start; start = findBlockStart(rest)) {
+    out += rest.slice(0, start.index);
+    rest = rest.slice(start.index);
+    let end = findBlockEnd(rest, start.legacy);
+    if (end === undefined) {
+      const tags = [...rest.matchAll(strayRegex())];
+      const last = tags[tags.length - 1];
+      end = last ? last.index + last[0].length : rest.length;
+    }
+    rest = rest.slice(Math.max(end, 1));
+  }
+  out = (out + rest).replace(strayRegex(), '');
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Clean leaked DSML markup out of the assistant turns of an outgoing
+ * OpenAI-style message list, in place: their text, and the arguments of
+ * their tool calls (repaired as in `repairToolInput`). Returns the number
+ * of messages changed.
+ */
+export function sanitizeDsmlHistory(messages: any[], types: ToolParamTypes): number {
+  let changed = 0;
+  for (const msg of messages) {
+    if (msg?.role !== 'assistant') { continue; }
+    let touched = false;
+    if (typeof msg.content === 'string') {
+      const cleaned = stripDsmlMarkup(msg.content);
+      if (cleaned !== msg.content) {
+        msg.content = cleaned || (Array.isArray(msg.tool_calls) && msg.tool_calls.length ? null : '');
+        touched = true;
+      }
+    } else if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part?.type === 'text' && typeof part.text === 'string') {
+          const cleaned = stripDsmlMarkup(part.text);
+          if (cleaned !== part.text) { part.text = cleaned; touched = true; }
+        }
+      }
+    }
+    for (const call of Array.isArray(msg.tool_calls) ? msg.tool_calls : []) {
+      const fn = call?.function;
+      if (typeof fn?.arguments !== 'string') { continue; }
+      const parsed = parseToolArguments(fn.arguments);
+      if (!parsed) { continue; }
+      const repaired = repairToolInput(String(fn.name ?? ''), parsed, types);
+      if (repaired.changed || !isJson(fn.arguments)) {
+        fn.arguments = JSON.stringify(repaired.input);
+        touched = true;
+      }
+    }
+    if (touched) { changed++; }
+  }
+  return changed;
 }
