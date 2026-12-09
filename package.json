@@ -2,7 +2,7 @@
   "name": "openrouter-maestro",
   "displayName": "OpenRouter Maestro",
   "description": "One extension to run OpenRouter models everywhere: native Copilot Chat provider, Claude Code launcher/config manager, and OpenAI Codex CLI/IDE provider setup. Browse, filter, and apply 500+ models with pricing and capability info.",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "publisher": "husamettinulutas",
   "author": {
     "name": "Hüsamettin Ulutaş",
@@ -281,6 +281,11 @@
           "default": "",
           "description": "Path to the Codex config.toml. Leave empty for the default ~/.codex/config.toml."
         },
+        "openrouterMaestro.codex.modelCatalog": {
+          "type": "boolean",
+          "default": true,
+          "description": "Give Codex a model catalog (maestro-model-catalog.json next to config.toml, set as model_catalog_json) that lists the active OpenRouter model. Without it, the Codex extension's model picker lists OpenAI's models and sends the one it shows instead of your OpenRouter model. Turn off only if you maintain your own model_catalog_json."
+        },
         "openrouterMaestro.maxInputTokensOverride": {
           "type": [
             "number",
@@ -420,7 +425,7 @@
     "compile": "tsc --noEmit",
     "watch": "node esbuild.js --watch",
     "package": "npx @vscode/vsce package --no-dependencies",
-    "test": "npx --yes tsx --test src/__tests__/apiKeyUtils.test.ts src/__tests__/tokenEstimation.test.ts src/__tests__/reasoningEffort.test.ts src/__tests__/toolResultContent.test.ts src/__tests__/servedModel.test.ts src/__tests__/htmlToText.test.ts src/__tests__/webSearch.test.ts src/__tests__/utilityModel.test.ts src/__tests__/codebase.test.ts src/__tests__/completionPrompt.test.ts src/__tests__/toolReplacement.test.ts src/__tests__/dsml.test.ts src/__tests__/usage.test.ts"
+    "test": "npx --yes tsx --test src/__tests__/apiKeyUtils.test.ts src/__tests__/tokenEstimation.test.ts src/__tests__/reasoningEffort.test.ts src/__tests__/toolResultContent.test.ts src/__tests__/servedModel.test.ts src/__tests__/htmlToText.test.ts src/__tests__/webSearch.test.ts src/__tests__/utilityModel.test.ts src/__tests__/codebase.test.ts src/__tests__/completionPrompt.test.ts src/__tests__/toolReplacement.test.ts src/__tests__/dsml.test.ts src/__tests__/usage.test.ts src/__tests__/codexCatalog.test.ts"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

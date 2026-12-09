@@ -18,7 +18,7 @@ import {
   AgentRoster,
   IntegrationStatus,
 } from '../types/models';
-import { AgentIntegration } from '../integrations/agentIntegration';
+import { AgentIntegration, agentApplyOptions } from '../integrations/agentIntegration';
 
 const SELECTED_MODELS_KEY = 'openrouter-selected-models';
 
@@ -433,11 +433,7 @@ export class ModelBrowserProvider implements vscode.WebviewViewProvider {
 
     try {
       const meta = this.cache.getModel(modelId);
-      const status = await integration.apply(modelId, apiKey, {
-        contextLength: meta?.contextLength,
-        maxOutputTokens: meta?.maxOutputTokens,
-        supportsReasoning: meta?.capabilities?.reasoning,
-      });
+      const status = await integration.apply(modelId, apiKey, agentApplyOptions(meta));
       await this.addToRoster(target, modelId);
       await this.sendAgentRosters(webview);
       this.postMessage(webview, {

@@ -140,6 +140,7 @@ model_reasoning_effort = "high"       # minimal|low|medium|high|xhigh
 model_reasoning_summary = "auto"
 model_context_window = <model context, max 272000>  # Codex assumes 272K for ids it doesn't know
 model_auto_compact_token_limit = <85% of that>     # or autoCompactPercent; compaction fires before the window is full
+model_catalog_json = "~/.codex/maestro-model-catalog.json"  # lists the model in Codex's picker
 
 [model_providers.openrouter]
 name = "OpenRouter"
@@ -147,6 +148,8 @@ base_url = "https://openrouter.ai/api/v1"
 env_key = "OPENROUTER_API_KEY"
 wire_api = "responses"
 ```
+
+**Codex's model picker.** The Codex IDE extension fills its picker from Codex's model catalog, and the model it shows is sent with every turn in place of `model` above. Without a catalog that list is OpenAI's, so OpenRouter would get a model like `gpt-5.6-sol`. Maestro therefore writes `maestro-model-catalog.json` next to `config.toml`, with only the active OpenRouter model in it, and Codex's picker shows that model as its default. The entry uses the same instructions, tools and request settings that Codex uses for models it doesn't know. Turn this off with `openrouterMaestro.codex.modelCatalog` if you maintain your own `model_catalog_json`.
 
 Management is **semantic**, not comment-based: Codex rewrites this file with its own TOML serializer, so Maestro locates sections and keys by name and leaves everything else byte-for-byte intact. A one-time `config.toml.maestro-backup` is written before the first change.
 
@@ -192,6 +195,7 @@ VS Code's built-in BYOK has included OpenRouter since 2026, but it hides `:free`
 | `openrouterMaestro.claudeCode.settingsScope` | `user` | Write Claude Code env to `~/.claude/settings.json` (`user`) or `.claude/settings.local.json` (`project`) |
 | `openrouterMaestro.claudeCode.smallFastModel` | *(empty)* | Cheaper model for Claude Code background/haiku-class tasks |
 | `openrouterMaestro.codex.configPath` | *(empty)* | Override for `~/.codex/config.toml` |
+| `openrouterMaestro.codex.modelCatalog` | `true` | List the active model in Codex's model picker through `model_catalog_json` |
 | `openrouterMaestro.enablePromptCaching` | `true` | `cache_control` prompt caching for Copilot requests |
 | `openrouterMaestro.sanitizeBase64Content` | `true` | Strip long base64 blobs to avoid guardrail 403s |
 | `openrouterMaestro.defaultReasoningEffort` | *(catalog default)* | Fallback thinking effort (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`); the Copilot picker overrides it per session |
@@ -231,6 +235,8 @@ Issues and pull requests are welcome at [github.com/husamettinulutas/openrouter-
 Successor to [openrouter-copilot-model-manager](https://github.com/husamettinulutas/openrouter-copilot-model-manager), extended from Copilot-only to all three agents.
 
 ## Credits
+
+`src/integrations/codexBaseInstructions.md` is the base prompt [OpenAI Codex](https://github.com/openai/codex) (Apache License 2.0) sends for models it doesn't know, as Codex 0.176 sends it. Maestro puts it in the Codex model catalog unchanged, so the model keeps getting the same instructions.
 
 The Copilot model-picker **Thinking Effort** integration was adapted from [@Irvingouj](https://github.com/Irvingouj)'s fork of the predecessor project ([`c2dc1de`](https://github.com/Irvingouj/openrouter-copilot-model-manager/commit/c2dc1de61a44ee6504f9c3d2de21b81f3cc1cbc6)), with the model-id heuristic removed and without enabling proposed APIs, so this build stays installable from the Marketplace on stable VS Code.
 

@@ -19,6 +19,8 @@ import {
 import { Logger } from '../utils/logger';
 import { OPENROUTER_APP_TITLE, OPENROUTER_APP_URL } from '../utils/branding';
 import { autoCompactPercent, codexContextLimits } from '../utils/usage';
+import { buildCodexModelCatalog } from '../utils/codexCatalog';
+import CODEX_BASE_INSTRUCTIONS from './codexBaseInstructions.md';
 
 /** Env var Codex reads the OpenRouter key from (via env_key in config.toml). */
 export const OPENROUTER_ENV_KEY = 'OPENROUTER_API_KEY';
@@ -28,6 +30,9 @@ const PROVIDER_ID = 'openrouter';
 
 /** globalState key holding the pre-apply snapshot used by restore(). */
 const SNAPSHOT_KEY = 'maestro-codex-snapshot';
+
+/** File next to config.toml that holds the catalog Maestro points `model_catalog_json` at. */
+const CATALOG_FILE = 'maestro-model-catalog.json';
 
 interface CodexSnapshot {
   configPath: string;
@@ -55,6 +60,14 @@ interface CodexSnapshot {
    * values in the file at the next apply are still the user's own.
    */
   contextLinesRecorded?: boolean;
+  /** Previous top-level `model_catalog_json = ...` line (undefined = absent). */
+  previousModelCatalogLine?: string;
+  /**
+   * True once the line above was captured. Snapshots taken by Maestro ≤1.3.5
+   * predate it; those versions never wrote the key, so the value in the file
+   * at the next apply is still the user's own.
+   */
+  catalogLineRecorded?: boolean;
   /**
    * Value the OPENROUTER_API_KEY user environment variable had before Maestro
    * first set it (null = it did not exist). Only recorded on Windows, where
@@ -80,6 +93,7 @@ const MANAGED_TOP_LEVEL_KEYS = [
   'model_supports_reasoning_summaries',
   'model_context_window',
   'model_auto_compact_token_limit',
+  'model_catalog_json',
 ] as const;
 
 /**
@@ -136,6 +150,36 @@ export class CodexIntegration implements AgentIntegration {
       .trim();
     if (custom) { return expandHome(custom); }
     return path.join(this.codexDir, 'config.toml');
+  }
+
+  /** The catalog file lives next to the config.toml it belongs to. */
+  private catalogPathFor(configPath: string): string {
+    return path.join(path.dirname(configPath), CATALOG_FILE);
+  }
+
+  /** Whether Maestro gives Codex a model catalog (openrouterMaestro.codex.modelCatalog). */
+  private catalogEnabled(): boolean {
+    return vscode.workspace
+      .getConfiguration('openrouterMaestro')
+      .get<boolean>('codex.modelCatalog', true);
+  }
+
+  /**
+   * True when Codex is wired to OpenRouter but config.toml does not match the
+   * catalog setting: the catalog is missing (as after an update from Maestro
+   * ≤1.3.5) or still there although the setting is off. Re-applying the
+   * active model then brings config.toml up to date.
+   */
+  async needsCatalogRefresh(): Promise<boolean> {
+    const status = await this.getStatus();
+    if (!status.active || !status.modelId) { return false; }
+    const configPath = this.getConfigPath();
+    const line = this.findTopLevelLine(readTextFile(configPath) ?? '', 'model_catalog_json');
+    const ownsLine = !!line?.includes(CATALOG_FILE);
+    if (this.catalogEnabled()) {
+      return !ownsLine || !fs.existsSync(this.catalogPathFor(configPath));
+    }
+    return ownsLine || fs.existsSync(this.catalogPathFor(configPath));
   }
 
   // ── TOML top-level key helpers ─────────────────────────────────────────────
@@ -277,7 +321,9 @@ export class CodexIntegration implements AgentIntegration {
       if (active) {
         const modelLine = this.findTopLevelLine(content, 'model');
         modelId = modelLine?.match(/=\s*"([^"]+)"/)?.[1];
-        detail = 'Note: Codex\'s own model picker labels custom models as "Custom" — requests still use the model shown here.';
+        detail = this.catalogEnabled()
+          ? 'In Codex\'s model picker, choose Default or this model.'
+          : 'Codex\'s model picker lists OpenAI\'s models, and the one it shows replaces this model. Turn on openrouterMaestro.codex.modelCatalog to list this model there.';
         if (process.platform === 'win32' && !process.env[OPENROUTER_ENV_KEY]) {
           detail += ` If Codex reports a missing ${OPENROUTER_ENV_KEY}, restart VS Code/terminal.`;
         }
@@ -346,6 +392,8 @@ export class CodexIntegration implements AgentIntegration {
           ? this.findTopLevelLine(existing, 'model_auto_compact_token_limit')
           : undefined,
         contextLinesRecorded: true,
+        previousModelCatalogLine: existing ? this.findTopLevelLine(existing, 'model_catalog_json') : undefined,
+        catalogLineRecorded: true,
         previousUserEnvKey:
           process.platform === 'win32' ? await this.readUserEnv(OPENROUTER_ENV_KEY) : undefined,
       };
@@ -353,15 +401,24 @@ export class CodexIntegration implements AgentIntegration {
     } else {
       // Upgrade a pre-1.3.0 snapshot: record the user's own context lines
       // before this apply strips them (older Maestro never wrote these keys).
-      const snapshot = this.globalState.get<CodexSnapshot>(SNAPSHOT_KEY)!;
+      let snapshot = this.globalState.get<CodexSnapshot>(SNAPSHOT_KEY)!;
       if (!snapshot.contextLinesRecorded) {
-        await this.globalState.update(SNAPSHOT_KEY, {
+        snapshot = {
           ...snapshot,
           previousContextWindowLine: existing ? this.findTopLevelLine(existing, 'model_context_window') : undefined,
           previousAutoCompactLine: existing
             ? this.findTopLevelLine(existing, 'model_auto_compact_token_limit')
             : undefined,
           contextLinesRecorded: true,
+        };
+        await this.globalState.update(SNAPSHOT_KEY, snapshot);
+      }
+      // Same for the catalog line, which Maestro ≤1.3.5 never wrote.
+      if (!snapshot.catalogLineRecorded) {
+        await this.globalState.update(SNAPSHOT_KEY, {
+          ...snapshot,
+          previousModelCatalogLine: existing ? this.findTopLevelLine(existing, 'model_catalog_json') : undefined,
+          catalogLineRecorded: true,
         });
       }
     }
@@ -415,11 +472,37 @@ export class CodexIntegration implements AgentIntegration {
       ? `model_context_window = ${limits.contextWindow}\n` +
         `model_auto_compact_token_limit = ${limits.autoCompactTokenLimit}\n`
       : '';
+    // Codex's model picker (IDE extension 26.5x) lists the catalog's models
+    // and sends the one marked default with every turn, in place of `model`
+    // above. Without a catalog it lists OpenAI's models, so OpenRouter got an
+    // OpenAI slug (issue #4). See utils/codexCatalog.ts.
+    const catalogPath = this.catalogPathFor(configPath);
+    let catalogLine = '';
+    if (this.catalogEnabled()) {
+      const catalog = buildCodexModelCatalog({
+        modelId,
+        displayName: options?.displayName,
+        contextWindow: limits?.contextWindow,
+        supportsReasoning: options?.supportsReasoning,
+        supportedEfforts: options?.supportedEfforts,
+        vision: options?.vision,
+        baseInstructions: CODEX_BASE_INSTRUCTIONS,
+      });
+      writeTextFileAtomic(catalogPath, JSON.stringify(catalog, null, 2) + '\n');
+      catalogLine = `model_catalog_json = "${tomlEscape(catalogPath)}"\n`;
+    } else {
+      this.removeCatalogFile(catalogPath);
+      // Keep a catalog of the user's own: the key was stripped above with the rest.
+      const ownLine = this.globalState.get<CodexSnapshot>(SNAPSHOT_KEY)?.previousModelCatalogLine;
+      if (ownLine !== undefined) { catalogLine = `${ownLine}\n`; }
+    }
+
     content =
       `model = "${tomlEscape(modelId)}"\n` +
       `model_provider = "${PROVIDER_ID}"\n` +
       reasoningLines +
       contextLines +
+      catalogLine +
       (content.startsWith('\n') ? '' : '\n') +
       content;
 
@@ -431,12 +514,21 @@ export class CodexIntegration implements AgentIntegration {
     let detail: string;
     if (process.platform === 'win32') {
       await this.persistUserEnv(OPENROUTER_ENV_KEY, apiKey);
-      detail = `Restart VS Code once so Codex sees ${OPENROUTER_ENV_KEY}. Codex's own picker will label this model "Custom" — that's a Codex UI limitation.`;
+      detail = `Restart VS Code once so Codex sees ${OPENROUTER_ENV_KEY}.`;
     } else {
       detail = `Add to your shell profile: export ${OPENROUTER_ENV_KEY}="<your-key>" (Codex resolves the key from that variable).`;
     }
 
     return { target: this.target, installed: true, active: true, modelId, configPath, detail };
+  }
+
+  /** Delete Maestro's catalog file, if it is there. */
+  private removeCatalogFile(catalogPath: string): void {
+    try {
+      if (fs.existsSync(catalogPath)) { fs.unlinkSync(catalogPath); }
+    } catch (error) {
+      Logger.warn(`Could not delete ${catalogPath}`, error);
+    }
   }
 
   /**
@@ -562,6 +654,7 @@ export class CodexIntegration implements AgentIntegration {
         snapshot?.previousSupportsReasoningSummariesLine,
         snapshot?.previousContextWindowLine,
         snapshot?.previousAutoCompactLine,
+        snapshot?.previousModelCatalogLine,
       ].filter((l): l is string => l !== undefined);
       if (restoredLines.length > 0) {
         content = restoredLines.join('\n') + '\n' + (content.startsWith('\n') ? content.slice(1) : content);
@@ -570,6 +663,7 @@ export class CodexIntegration implements AgentIntegration {
       writeTextFileAtomic(configPath, content);
       Logger.info(`Codex config restored in ${configPath}`);
     }
+    this.removeCatalogFile(this.catalogPathFor(configPath));
 
     await this.restoreUserEnv(snapshot?.previousUserEnvKey);
     await this.globalState.update(SNAPSHOT_KEY, undefined);

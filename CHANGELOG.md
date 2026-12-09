@@ -3,6 +3,16 @@
 All notable changes to **OpenRouter Maestro** are documented here.
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.6]
+
+**Codex now uses your OpenRouter model instead of the one in its own picker** ([#4](https://github.com/husamettinulutas/openrouter-maestro/issues/4)).
+
+- **The OpenRouter model is listed in Codex's model picker.** Newer versions of the Codex IDE extension fill the picker from Codex's model catalog and send the selected model with every turn. That replaces the `model` Maestro writes to `config.toml`. The list held only OpenAI's models, so OpenRouter got a request for a model such as `gpt-5.6-sol`, and the "Custom" entry older versions showed was gone. Maestro now writes `maestro-model-catalog.json` next to `config.toml` and points `model_catalog_json` at it. The file lists only the active OpenRouter model, under its OpenRouter name. Codex's picker shows it as the default and sends it.
+- **The model's limits come with it.** The entry has the model's context window, the reasoning efforts it supports (none for models that don't reason) and whether it reads images. Codex no longer warns *"Model metadata … not found. Defaulting to fallback metadata"*.
+- **Requests are otherwise unchanged.** The entry uses the instructions, tools and request settings Codex already used for OpenRouter models. This was checked by comparing the requests Codex 0.176 sends with and without the catalog.
+- **No re-activation needed.** If Codex is already set to an OpenRouter model, Maestro adds the catalog the next time VS Code starts. Then reload the window, open a new Codex chat, and pick **Default** or the OpenRouter model if the picker still shows an OpenAI one.
+- Choosing **Codex's own model** deletes the file and the key. A `model_catalog_json` of your own is put back. Turn the catalog off with `openrouterMaestro.codex.modelCatalog`.
+
 ## [1.3.5]
 
 **DeepSeek markup no longer breaks tool calls in Copilot Chat** (reported in [openrouter-copilot-model-manager#5](https://github.com/husamettinulutas/openrouter-copilot-model-manager/issues/5)).

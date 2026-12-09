@@ -5,7 +5,7 @@ import { ModelBrowserProvider } from './views/webviewProvider';
 import { OpenRouterChatProvider } from './provider/openRouterProvider';
 import { SecretsManager } from './utils/secrets';
 import { Logger } from './utils/logger';
-import { AgentIntegration } from './integrations/agentIntegration';
+import { AgentIntegration, agentApplyOptions } from './integrations/agentIntegration';
 import { ClaudeCodeIntegration } from './integrations/claudeCode';
 import { CodexIntegration } from './integrations/codex';
 import { AgentTarget } from './types/models';
@@ -41,15 +41,32 @@ async function reapplyActiveAgentModels(
       const status = await integration.getStatus();
       if (!status.active || !status.modelId) { continue; }
       const meta = cache.getModel(status.modelId);
-      await integration.apply(status.modelId, apiKey, {
-        contextLength: meta?.contextLength,
-        maxOutputTokens: meta?.maxOutputTokens,
-        supportsReasoning: meta?.capabilities?.reasoning,
-      });
-      Logger.info(`Re-applied ${status.modelId} to ${integration.target} for the new compaction point.`);
+      await integration.apply(status.modelId, apiKey, agentApplyOptions(meta));
+      Logger.info(`Re-applied ${status.modelId} to ${integration.target} to pick up changed settings.`);
     } catch (error) {
       Logger.error(`Failed to re-apply the model to ${integration.target}`, error);
     }
+  }
+}
+
+/**
+ * Bring an active Codex setup up to date with the model catalog setting.
+ * Maestro ≤1.3.5 wrote no catalog, so Codex's picker kept sending its own
+ * OpenAI model (issue #4); this fixes those configs without a re-activation.
+ */
+async function refreshCodexCatalog(codex: CodexIntegration, secrets: SecretsManager, cache: ModelCache): Promise<void> {
+  try {
+    if (!(await codex.needsCatalogRefresh())) { return; }
+    // Without the model's metadata a re-apply would drop its context window
+    // from config.toml; wait for a cache that has it.
+    const { modelId } = await codex.getStatus();
+    if (!modelId || !cache.getModel(modelId)) {
+      Logger.info('Codex model catalog not updated yet: the active model is not in the model cache.');
+      return;
+    }
+    await reapplyActiveAgentModels([codex], secrets, cache);
+  } catch (error) {
+    Logger.error('Failed to update the Codex model catalog', error);
   }
 }
 
@@ -216,6 +233,8 @@ export function activate(context: vscode.ExtensionContext) {
       // files, so rewrite those for the model that is active in each.
       if (e.affectsConfiguration('openrouterMaestro.autoCompactPercent')) {
         void reapplyActiveAgentModels(integrations, secrets, cache);
+      } else if (e.affectsConfiguration('openrouterMaestro.codex.modelCatalog')) {
+        void refreshCodexCatalog(codex, secrets, cache);
       }
     })
   );
@@ -387,6 +406,8 @@ export function activate(context: vscode.ExtensionContext) {
       openRouterProvider.refresh();
       await offerUtilityModel(cache, context.globalState, await secrets.hasApiKey());
     }
+    // After the cache, so the catalog gets the model's name and limits.
+    await refreshCodexCatalog(codex, secrets, cache);
   });
 
   Logger.info('OpenRouter Maestro activated ✅');

@@ -1,4 +1,4 @@
-import { AgentTarget, IntegrationStatus } from '../types/models';
+import { AgentTarget, IntegrationStatus, ProcessedModel } from '../types/models';
 
 /**
  * Model metadata forwarded to integrations so agent configs can be tuned to
@@ -11,6 +11,24 @@ export interface AgentApplyOptions {
   maxOutputTokens?: number;
   /** Whether the model emits reasoning/thinking output. */
   supportsReasoning?: boolean;
+  /** The model's display name on OpenRouter. */
+  displayName?: string;
+  /** Reasoning efforts OpenRouter lists for the model. */
+  supportedEfforts?: string[];
+  /** Whether the model accepts image input. */
+  vision?: boolean;
+}
+
+/** Apply options for a model from the cache (all undefined when it is not cached). */
+export function agentApplyOptions(meta: ProcessedModel | undefined): AgentApplyOptions {
+  return {
+    contextLength: meta?.contextLength,
+    maxOutputTokens: meta?.maxOutputTokens,
+    supportsReasoning: meta?.capabilities?.reasoning,
+    displayName: meta?.name,
+    supportedEfforts: meta?.reasoning?.supportedEfforts,
+    vision: meta?.capabilities?.vision,
+  };
 }
 
 /**
